@@ -191,8 +191,51 @@ class salat extends eqLogic {
     return $this->postToHtml($_version, template_replace($replace, getTemplate('core', $version, 'salat', 'salat')));
   }
 
+  /**
+   * Décale une heure au format Gi (ex : 733 pour 7h33) d'un nombre de minutes
+   */
+  public static function shiftTime($_time, $_minutes) {
+    return date('Gi', strtotime(sprintf('%+d', $_minutes) . ' minutes', strtotime(substr_replace($_time, ':', -2, 0))));
+  }
+
+  /**
+   * Extrait les horaires de la sortie d'ipraytime.
+   * Lecture par libellé et non par numéro de ligne : selon la locale, ipraytime n'affiche pas
+   * les lignes contenant le caractère ° (latitude, longitude, qibla).
+   */
+  public static function parsePrayTime($_lines) {
+    $return = array('qibla' => '');
+    foreach ($_lines as $line) {
+      if (preg_match('/^\s*\[\s*\d+-\s*\d+-\d+\](.*)$/', $line, $match)) {
+        if (preg_match_all('/(\d{1,2}):(\d{2})/', $match[1], $times) == 6) {
+          foreach (array('fajr', 'shurooq', 'dhuhr', 'asr', 'maghrib', 'isha') as $i => $name) {
+            $return[$name] = $times[1][$i] . $times[2][$i];
+          }
+        }
+      } elseif (preg_match("/^(Today's Imsaak|Tomorrow's Imsaak|Tomorrow's Fajr)\s*:\s*(\d{1,2}):(\d{2})/", $line, $match)) {
+        $names = array("Today's Imsaak" => 'imsak', "Tomorrow's Imsaak" => 'imsak1', "Tomorrow's Fajr" => 'fajr1');
+        $return[$names[$match[1]]] = $match[2] . $match[3];
+      } elseif (preg_match('/^\s*Qibla\s*:\s*(\d+)/', $line, $match)) {
+        $return['qibla'] = $match[1];
+      }
+    }
+    return $return;
+  }
+
+  /**
+   * Cherche l'évènement du jour dans la sortie d'idate
+   */
+  public static function parseEvent($_lines) {
+    foreach ($_lines as $line) {
+      if (preg_match('/Event on this Day\s*:\s*(.+)$/', $line, $match)) {
+        return trim($match[1]);
+      }
+    }
+    return 'Aucun';
+  }
+
   public function getInformations() {
-      if ($this->getConfiguration('geoloc', 'none') == 'none') {
+      if (in_array($this->getConfiguration('geoloc', 'none'), array('none', ''))) {
           return;
       }
       if ($this->getConfiguration('geoloc') == 'jeedom') {
@@ -217,87 +260,43 @@ class salat extends eqLogic {
     }
     $uoif = $this->getConfiguration('uoif', '');
 
-    log::add('salat', 'debug', 'Configuration : coordinate ' . $geolocval . ' methode ' . $method . ' madzab ' . $madzab . ' fajr ' . $fajr . ' isha ' . $isha . ' dst ' . $dst);
+    log::add('salat', 'debug', 'Configuration : coordinate ' . implode(',', $geoloctab) . ' methode ' . $method . ' madzab ' . $madzab . ' fajr ' . $fajr . ' isha ' . $isha . ' dst ' . $dst);
 
-    exec('ipraytime --latitude '.escapeshellarg($geoloctab[0]).' --longitude '.escapeshellarg($geoloctab[1]).' -a '.escapeshellarg($method).' --fajrangle '.escapeshellarg($fajr).' --ishaangle '.escapeshellarg($isha).' --dst '.escapeshellarg($dst), $itools);
-    $iSalat = $itools[11];
-    $tSalat = explode('    ', $iSalat);
-    $fajr = str_replace(':','',str_replace(' ','',$tSalat[1]));
-    //-5mn pour UOIF
-    if ($uoif = "1") {
-      $modulo = $fajr % 100;
-      if ($modulo < 5) {
-        $result['fajr'] = $fajr - 45;
-      }else {
-        $result['fajr'] = $fajr -5;
+    exec('LC_ALL=C.UTF-8 ipraytime --latitude '.escapeshellarg(trim($geoloctab[0])).' --longitude '.escapeshellarg(trim($geoloctab[1])).' -a '.escapeshellarg($method).' --fajrangle '.escapeshellarg($fajr).' --ishaangle '.escapeshellarg($isha).' --dst '.escapeshellarg($dst), $itools);
+    $times = self::parsePrayTime($itools);
+    foreach (array('fajr', 'shurooq', 'dhuhr', 'asr', 'maghrib', 'isha', 'imsak', 'imsak1', 'fajr1') as $name) {
+      if (!isset($times[$name])) {
+        log::add('salat', 'error', __('Horaires illisibles, vérifiez que le paquet itools est installé et que la configuration est correcte', __FILE__));
+        log::add('salat', 'debug', 'ipraytime : ' . print_r($itools, true));
+        return;
       }
     }
-    $result['sahur'] = date('Gi',strtotime("- " . $this->getConfiguration('sahur', '0') . " minutes", strtotime(substr_replace($result['fajr'],':',-2,0))));
-    $result['shurooq'] = str_replace(':','',str_replace(' ','',$tSalat[2]));
-    $result['dhuhr'] = str_replace(':','',str_replace(' ','',$tSalat[3]));
-    $result['asr'] = str_replace(':','',str_replace(' ','',$tSalat[4]));
-    $maghrib = str_replace(':','',str_replace(' ','',$tSalat[5]));
-    //+5mn pour UOIF
-    if ($uoif = "1") {
-      $modulo = $maghrib % 100;
-      if ($modulo > 54) {
-        $result['maghrib'] = $maghrib + 45;
-      }else {
-        $result['maghrib'] = $maghrib + 5;
-      }
+    $result = $times;
+    //ajustement de 5mn pour UOIF, seulement si demandé
+    if (trim($uoif) == '1') {
+      $result['fajr'] = self::shiftTime($times['fajr'], -5);
+      $result['maghrib'] = self::shiftTime($times['maghrib'], 5);
+      $result['isha'] = self::shiftTime($times['isha'], 5);
+      $result['fajr1'] = self::shiftTime($times['fajr1'], -5);
     }
-    $result['premaghrib'] = date('Gi',strtotime("- " . $this->getConfiguration('premaghrib', '0') . " minutes", strtotime(substr_replace($result['maghrib'],':',-2,0))));
-    $isha = str_replace(':','',str_replace(' ','',$tSalat[6]));
-    //+5mn pour UOIF
-    if ($uoif = "1") {
-      $modulo = $isha % 100;
-      if ($modulo > 54) {
-        $result['isha'] = $isha + 45;
-      }else {
-        $result['isha'] = $isha + 5;
-      }
+    $result['sahur'] = self::shiftTime($result['fajr'], -intval($this->getConfiguration('sahur', 0)));
+    $result['premaghrib'] = self::shiftTime($result['maghrib'], -intval($this->getConfiguration('premaghrib', 0)));
+
+    exec('idate --simple', $idate);
+    if (!isset($idate[0])) {
+      log::add('salat', 'error', __('Date hégirienne illisible, vérifiez que le paquet itools est installé', __FILE__));
+      return;
     }
-    $tImsak = explode(' : ', $itools[13]);
-    $result['imsak'] = str_replace(':','',str_replace(' ','',$tImsak[1]));
-
-    $tImsak1 = explode(' :  ', $itools[14]);
-    $result['imsak1'] = str_replace(':','',str_replace(' ','',$tImsak1[1]));
-
-    $iFajr1 = $itools[15];
-    $tFajr1 = explode(' : ', $iFajr1);
-    $fajr1 = str_replace(':','',str_replace(' ','',$tFajr1[1]));
-    //-5mn pour UOIF
-    if ($uoif = "1") {
-      $modulo = $fajr1 % 100;
-      if ($modulo < 5) {
-        $result['fajr1'] = $fajr1 - 45;
-      }else {
-        $result['fajr1'] = $fajr1 -5;
-      }
-    }
-
-    $iQibla = utf8_encode($itools[7]);
-    $tQibla = explode(': ', $iQibla);
-    $nQibla = explode('°', $tQibla[1]);
-    $result['qibla'] = $nQibla[0];
-
-    exec('idate --simple --latitude ' . $geoloctab[0] . ' --longitude ' . $geoloctab[1] . ' -a ' . $method . ' --fajrangle ' . $fajr . ' --ishaangle ' . $isha . ' --dst ' . $dst, $idate);
-    $date = $idate[0];
+    $date = trim($idate[0]);
     $result['date'] = $date;
 
-    if (isset($idate[3])) {
-      $iEvent = $idate[3];
-      $tEvent = explode(' : ', $iEvent);
-      $result['event'] = $tEvent[1];
-    }else {
-      $result['event'] = 'Aucun';
-    }
+    $result['event'] = self::parseEvent($idate);
 
     $detail = explode('/', $date);
-    $result['day'] = $detail[0];
-    $result['month'] = $detail[1];
+    $result['day'] = trim($detail[0]);
+    $result['month'] = trim($detail[1]);
     $details = explode(' A.H', $detail[2]);
-    $annee = $details[0];
+    $annee = trim($details[0]);
     $annee1 = $annee + 1;
     $compared = $result['month'] . $result['day'];
     $date = $annee1 . '0101';
@@ -355,16 +354,10 @@ class salat extends eqLogic {
 
     $tomorrow = mktime(0, 0, 0, date("m"), date("d")+1, date("y"));
     $tom1 = date("Ymd", $tomorrow);
-    exec('idate --simple --gregorian ' . $tom1 . ' --latitude ' . $geoloctab[0] . ' --longitude ' . $geoloctab[1] . ' -a ' . $method . ' --fajrangle ' . $fajr . ' --ishaangle ' . $isha . ' --dst ' . $dst, $idate1);
-    $date1 = $idate1[0];
+    exec('idate --simple --gregorian ' . $tom1, $idate1);
+    $date1 = trim($idate1[0]);
     $result['date1'] = $date1;
-    if (isset($idate1[3])) {
-      $iEvent1 = $idate1[3];
-      $tEvent1 = explode(' : ', $iEvent1);
-      $result['event1'] = $tEvent1[1];
-    }else {
-      $result['event1'] = 'Aucun';
-    }
+    $result['event1'] = self::parseEvent($idate1);
 
     $actual = date('Hi');
 
@@ -452,7 +445,7 @@ class salat extends eqLogic {
               $cron->setFunction('run');
               $cron->setOption(array('salat_id' => intval($this->getId()),'time' => $result['fajr1'],'next' => 'Fajr'));
             }
-            $next = strtotime(substr_replace($isha,':',-2,0));
+            $next = strtotime(substr_replace($result['isha'],':',-2,0));
             $cron->setSchedule(date('i', $next) . ' ' . date('H', $next) . ' ' . date('d', $next) . ' ' . date('m', $next) . ' * ' . date('Y', $next));
           $cron->setOnce(1);
             $cron->save();
